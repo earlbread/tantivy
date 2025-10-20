@@ -44,6 +44,35 @@ fn main() -> tantivy::Result<()> {
         }"#,
     )?;
     index_writer.add_document(doc)?;
+
+    // Add more documents for CIDR and wildcard testing
+    let doc = TantivyDocument::parse_json(
+        &schema,
+        r#"{
+            "ip": "192.168.1.10",
+            "event_type": "login"
+        }"#,
+    )?;
+    index_writer.add_document(doc)?;
+
+    let doc = TantivyDocument::parse_json(
+        &schema,
+        r#"{
+            "ip": "192.168.1.50",
+            "event_type": "page_view"
+        }"#,
+    )?;
+    index_writer.add_document(doc)?;
+
+    let doc = TantivyDocument::parse_json(
+        &schema,
+        r#"{
+            "ip": "10.0.0.5",
+            "event_type": "login"
+        }"#,
+    )?;
+    index_writer.add_document(doc)?;
+
     // ### IPv6
     // Adding a document that contains an IPv6 address.
     let doc = TantivyDocument::parse_json(
@@ -73,22 +102,25 @@ fn main() -> tantivy::Result<()> {
         assert_eq!(count_docs.len(), 1);
     }
     {
-        // Exclusive range queries
+        // Exclusive range queries - excludes 192.168.0.80, includes up to 192.168.1.100
+        // This will match 192.168.1.10 and 192.168.1.50
         let query = query_parser.parse_query("ip:{192.168.0.80 TO 192.168.1.100]")?;
-        let count_docs = searcher.search(&*query, &TopDocs::with_limit(2))?;
-        assert_eq!(count_docs.len(), 0);
+        let count_docs = searcher.search(&*query, &TopDocs::with_limit(5))?;
+        assert_eq!(count_docs.len(), 2);
     }
     {
         // Find docs with IP addresses smaller equal 192.168.1.100
+        // Matches: 10.0.0.5, 192.168.0.33, 192.168.0.80, 192.168.1.10, 192.168.1.50
         let query = query_parser.parse_query("ip:[* TO 192.168.1.100]")?;
-        let count_docs = searcher.search(&*query, &TopDocs::with_limit(2))?;
-        assert_eq!(count_docs.len(), 2);
+        let count_docs = searcher.search(&*query, &TopDocs::with_limit(10))?;
+        assert_eq!(count_docs.len(), 5);
     }
     {
         // Find docs with IP addresses smaller than 192.168.1.100
+        // Matches: 10.0.0.5, 192.168.0.33, 192.168.0.80, 192.168.1.10, 192.168.1.50
         let query = query_parser.parse_query("ip:[* TO 192.168.1.100}")?;
-        let count_docs = searcher.search(&*query, &TopDocs::with_limit(2))?;
-        assert_eq!(count_docs.len(), 2);
+        let count_docs = searcher.search(&*query, &TopDocs::with_limit(10))?;
+        assert_eq!(count_docs.len(), 5);
     }
 
     // ### Exact Queries
@@ -106,5 +138,54 @@ fn main() -> tantivy::Result<()> {
         assert_eq!(count_docs, 1);
     }
 
+    // ### CIDR Queries
+    // You can use CIDR notation for IP range queries
+    {
+        // Find all IPs in the 192.168.1.0/24 subnet
+        let query = query_parser.parse_query("ip:192.168.1.0/24")?;
+        let count_docs = searcher.search(&*query, &Count)?;
+        assert_eq!(count_docs, 2); // 192.168.1.10 and 192.168.1.50
+        println!("Found {} documents in 192.168.1.0/24 subnet", count_docs);
+    }
+    {
+        // Find all IPs in the 192.168.0.0/16 subnet
+        let query = query_parser.parse_query("ip:192.168.0.0/16")?;
+        let count_docs = searcher.search(&*query, &Count)?;
+        assert_eq!(count_docs, 4); // All 192.168.*.* addresses
+        println!("Found {} documents in 192.168.0.0/16 subnet", count_docs);
+    }
+    {
+        // Find all IPs in the 10.0.0.0/8 subnet
+        let query = query_parser.parse_query("ip:10.0.0.0/8")?;
+        let count_docs = searcher.search(&*query, &Count)?;
+        assert_eq!(count_docs, 1); // 10.0.0.5
+        println!("Found {} documents in 10.0.0.0/8 subnet", count_docs);
+    }
+
+    // ### Wildcard Queries
+    // You can use wildcards (*) for IP range queries
+    {
+        // Find all IPs matching 192.168.1.*
+        let query = query_parser.parse_query("ip:192.168.1.*")?;
+        let count_docs = searcher.search(&*query, &Count)?;
+        assert_eq!(count_docs, 2); // 192.168.1.10 and 192.168.1.50
+        println!("Found {} documents matching 192.168.1.*", count_docs);
+    }
+    {
+        // Find all IPs matching 192.168.*.*
+        let query = query_parser.parse_query("ip:192.168.*.*")?;
+        let count_docs = searcher.search(&*query, &Count)?;
+        assert_eq!(count_docs, 4); // All 192.168.*.* addresses
+        println!("Found {} documents matching 192.168.*.*", count_docs);
+    }
+    {
+        // Find all IPs matching 10.*.*.*
+        let query = query_parser.parse_query("ip:10.*.*.*")?;
+        let count_docs = searcher.search(&*query, &Count)?;
+        assert_eq!(count_docs, 1); // 10.0.0.5
+        println!("Found {} documents matching 10.*.*.*", count_docs);
+    }
+
+    println!("All IP queries executed successfully!");
     Ok(())
 }

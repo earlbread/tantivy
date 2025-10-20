@@ -20,8 +20,8 @@ use crate::query::{
     PhraseQuery, Query, RegexQuery, TermQuery, TermSetQuery,
 };
 use crate::schema::{
-    Facet, FacetParseError, Field, FieldType, IndexRecordOption, IntoIpv6Addr, JsonObjectOptions,
-    Schema, Term, TextFieldIndexing, Type,
+    parse_cidr, parse_ip_wildcard, Facet, FacetParseError, Field, FieldType, IndexRecordOption,
+    IntoIpv6Addr, IpPatternError, JsonObjectOptions, Schema, Term, TextFieldIndexing, Type,
 };
 use crate::time::format_description::well_known::Rfc3339;
 use crate::time::OffsetDateTime;
@@ -104,6 +104,9 @@ pub enum QueryParserError {
     /// The format for the ip field is invalid.
     #[error("The ip field is malformed: {0}")]
     IpFormatError(#[from] AddrParseError),
+    /// The IP pattern (CIDR or wildcard) is invalid.
+    #[error("Invalid IP pattern: {0}")]
+    IpPatternError(#[from] IpPatternError),
 }
 
 /// Recursively remove empty clause from the AST
@@ -620,6 +623,25 @@ impl QueryParser {
                 Ok(vec![LogicalLiteral::Term(bytes_term)])
             }
             FieldType::IpAddr(_) => {
+                // Check for CIDR notation
+                if phrase.contains('/') {
+                    let (start_ip, end_ip) = parse_cidr(phrase)?;
+                    return Ok(vec![LogicalLiteral::Range {
+                        lower: Bound::Included(Term::from_field_ip_addr(field, start_ip)),
+                        upper: Bound::Included(Term::from_field_ip_addr(field, end_ip)),
+                    }]);
+                }
+
+                // Check for wildcard pattern (prefix flag or contains *)
+                if prefix || phrase.contains('*') {
+                    let (start_ip, end_ip) = parse_ip_wildcard(phrase)?;
+                    return Ok(vec![LogicalLiteral::Range {
+                        lower: Bound::Included(Term::from_field_ip_addr(field, start_ip)),
+                        upper: Bound::Included(Term::from_field_ip_addr(field, end_ip)),
+                    }]);
+                }
+
+                // Single IP address
                 let ip_v6 = IpAddr::from_str(phrase)?.into_ipv6_addr();
                 let term = Term::from_field_ip_addr(field, ip_v6);
                 Ok(vec![LogicalLiteral::Term(term)])
@@ -1122,6 +1144,7 @@ mod test {
         schema_builder.add_bool_field("bool", INDEXED);
         schema_builder.add_bool_field("notindexed_bool", STORED);
         schema_builder.add_u64_field("u64_ff", FAST);
+        schema_builder.add_ip_addr_field("ip", INDEXED);
         schema_builder.build()
     }
 
@@ -2109,6 +2132,86 @@ mod test {
         assert_eq!(
             err.to_string(),
             "Unsupported query: Regex queries are not allowed."
+        );
+    }
+
+    #[test]
+    fn test_ip_cidr_query() {
+        // Test IPv4 CIDR /24
+        let ast = parse_query_to_logical_ast("ip:192.168.1.0/24", false).unwrap();
+        let ast_str = format!("{:?}", ast);
+        assert!(ast_str.contains("TO"));
+        assert!(ast_str.contains("192.168.1.0"));
+        assert!(ast_str.contains("192.168.1.255"));
+
+        // Test IPv4 CIDR /16
+        let ast = parse_query_to_logical_ast("ip:172.16.0.0/16", false).unwrap();
+        let ast_str = format!("{:?}", ast);
+        assert!(ast_str.contains("TO"));
+        assert!(ast_str.contains("172.16.0.0"));
+        assert!(ast_str.contains("172.16.255.255"));
+
+        // Test IPv4 CIDR /8
+        let ast = parse_query_to_logical_ast("ip:10.0.0.0/8", false).unwrap();
+        let ast_str = format!("{:?}", ast);
+        assert!(ast_str.contains("TO"));
+        assert!(ast_str.contains("10.0.0.0"));
+        assert!(ast_str.contains("10.255.255.255"));
+    }
+
+    #[test]
+    fn test_ip_wildcard_query() {
+        // Test single wildcard
+        let ast = parse_query_to_logical_ast("ip:192.168.1.*", false).unwrap();
+        let ast_str = format!("{:?}", ast);
+        assert!(ast_str.contains("TO"));
+        assert!(ast_str.contains("192.168.1.0"));
+        assert!(ast_str.contains("192.168.1.255"));
+
+        // Test double wildcard
+        let ast = parse_query_to_logical_ast("ip:192.168.*.*", false).unwrap();
+        let ast_str = format!("{:?}", ast);
+        assert!(ast_str.contains("TO"));
+        assert!(ast_str.contains("192.168.0.0"));
+        assert!(ast_str.contains("192.168.255.255"));
+
+        // Test three wildcards
+        let ast = parse_query_to_logical_ast("ip:10.*.*.*", false).unwrap();
+        let ast_str = format!("{:?}", ast);
+        assert!(ast_str.contains("TO"));
+        assert!(ast_str.contains("10.0.0.0"));
+        assert!(ast_str.contains("10.255.255.255"));
+    }
+
+    #[test]
+    fn test_ip_single_address() {
+        // Single IP address should still work
+        let ast = parse_query_to_logical_ast("ip:192.168.1.1", false).unwrap();
+        assert!(format!("{:?}", ast).contains("Term"));
+        assert!(format!("{:?}", ast).contains("192.168.1.1"));
+    }
+
+    #[test]
+    fn test_ip_cidr_invalid() {
+        // Invalid prefix length
+        let err = parse_query_to_logical_ast("ip:192.168.1.0/33", false).unwrap_err();
+        assert!(err.to_string().contains("Invalid IP pattern"));
+
+        // No slash
+        let err = parse_query_to_logical_ast("ip:192.168.1.0/", false).unwrap_err();
+        assert!(err.to_string().contains("Invalid IP pattern"));
+    }
+
+    #[test]
+    fn test_ip_wildcard_invalid() {
+        // Invalid number of octets
+        let err = parse_query_to_logical_ast("ip:192.168.1", false).unwrap_err();
+        let err_msg = err.to_string();
+        println!("Error message: {}", err_msg);
+        assert!(
+            err_msg.contains("Invalid IP pattern")
+                || err_msg.contains("ip field is malformed")
+                || err_msg.contains("invalid")
         );
     }
 }
